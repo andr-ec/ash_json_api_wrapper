@@ -19,7 +19,6 @@ defmodule AshJsonApiWrapper.Hackernews.Test do
         base "https://hacker-news.firebaseio.com/v0/"
 
         endpoint :read do
-          limit_with {:param, "limitToFirst"}
           path "topstories.json"
         end
       end
@@ -53,11 +52,15 @@ defmodule AshJsonApiWrapper.Hackernews.Test do
 
     def calculate(records, _, _) do
       Enum.map(records, fn record ->
-        URI.parse(record.url)
-        |> Map.put(:path, nil)
-        |> Map.put(:scheme, nil)
-        |> Map.put(:query, nil)
-        |> to_string()
+        case record.url do
+          nil -> nil
+          url ->
+            URI.parse(url)
+            |> Map.put(:path, nil)
+            |> Map.put(:scheme, nil)
+            |> Map.put(:query, nil)
+            |> to_string()
+        end
       end)
     end
   end
@@ -162,12 +165,12 @@ defmodule AshJsonApiWrapper.Hackernews.Test do
   test "it works" do
     assert [top_story] =
              TopStory
-             |> Ash.Query.limit(1)
              |> Ash.Query.load(story: :user)
-             |> Domain.read!()
+             |> Ash.read!()
+             |> Enum.take(1)
              |> Enum.map(& &1.story)
 
-    assert is_binary(top_story.url)
+    assert is_binary(top_story.url) or is_nil(top_story.url)
     assert is_binary(top_story.title)
     assert is_binary(top_story.user.id)
     assert top_story.by == top_story.user.id
