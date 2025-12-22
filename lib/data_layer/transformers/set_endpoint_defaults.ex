@@ -16,8 +16,11 @@ defmodule AshJsonApiWrapper.DataLayer.Transformers.SetEndpointDefaults do
 
     dsl
     |> AshJsonApiWrapper.DataLayer.Info.endpoints()
+    # Only process standard Endpoint types which have fields, paginator, etc.
+    # Skip ActionEndpoint, StreamEndpoint, UploadEndpoint, AsyncEndpoint
+    |> Enum.filter(&match?(%AshJsonApiWrapper.Endpoint{}, &1))
     |> Enum.reduce({:ok, dsl}, fn endpoint, {:ok, dsl} ->
-      endpoint_field_names = Enum.map(endpoint.fields, & &1.name)
+      endpoint_field_names = Enum.map(endpoint.fields || [], & &1.name)
 
       {:ok,
        Transformer.replace_entity(
@@ -28,7 +31,7 @@ defmodule AshJsonApiWrapper.DataLayer.Transformers.SetEndpointDefaults do
            | entity_path: endpoint.entity_path || base_entity_path,
              paginator: endpoint.paginator || base_paginator,
              fields:
-               Enum.reject(base_fields, &(&1.name in endpoint_field_names)) ++ endpoint.fields
+               Enum.reject(base_fields, &(&1.name in endpoint_field_names)) ++ (endpoint.fields || [])
          }
        )}
     end)

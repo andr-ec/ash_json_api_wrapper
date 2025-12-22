@@ -41,6 +41,91 @@ defmodule AshJsonApiWrapper.DataLayer do
     args: [:action]
   }
 
+  @action_endpoint %Spark.Dsl.Entity{
+    name: :action_endpoint,
+    target: AshJsonApiWrapper.ActionEndpoint,
+    schema: AshJsonApiWrapper.ActionEndpoint.schema(),
+    docs: """
+    Configure an endpoint for a custom/generic action.
+
+    Action endpoints support non-CRUD operations like attach/detach, search, run, etc.
+    Path parameters are substituted from action arguments.
+
+    Example:
+        action_endpoint :attach_tool do
+          path "/agents/:agent_id/tools/attach/:tool_id"
+          method :patch
+        end
+    """,
+    args: [:action]
+  }
+
+  @stream_endpoint %Spark.Dsl.Entity{
+    name: :stream_endpoint,
+    target: AshJsonApiWrapper.StreamEndpoint,
+    schema: AshJsonApiWrapper.StreamEndpoint.schema(),
+    docs: """
+    Configure a streaming endpoint for Server-Sent Events (SSE).
+
+    Stream endpoints support real-time streaming responses like message streaming.
+    Path parameters are substituted from action arguments.
+
+    Example:
+        stream_endpoint :stream_messages do
+          path "/agents/:agent_id/messages/stream"
+          method :post
+          event_type :sse
+        end
+    """,
+    args: [:action]
+  }
+
+  @upload_endpoint %Spark.Dsl.Entity{
+    name: :upload_endpoint,
+    target: AshJsonApiWrapper.UploadEndpoint,
+    schema: AshJsonApiWrapper.UploadEndpoint.schema(),
+    docs: """
+    Configure an endpoint for file uploads using multipart form data.
+
+    Upload endpoints support file upload operations.
+    Path parameters are substituted from action arguments.
+
+    Example:
+        upload_endpoint :upload_file do
+          path "/folders/:folder_id/upload"
+          file_field :file
+        end
+    """,
+    args: [:action]
+  }
+
+  @async_endpoint %Spark.Dsl.Entity{
+    name: :async_endpoint,
+    target: AshJsonApiWrapper.AsyncEndpoint,
+    schema: AshJsonApiWrapper.AsyncEndpoint.schema(),
+    docs: """
+    Configure an endpoint for async/background operations that return job IDs.
+
+    Async endpoints initiate a background operation and poll for completion.
+    Path parameters are substituted from action arguments.
+
+    Example:
+        async_endpoint :send_message_async do
+          path "/agents/:agent_id/messages/async"
+          method :post
+          job_id_path "$.run_id"
+          poll_path "/runs/:job_id"
+          poll_interval 1000
+          max_poll_attempts 60
+          completed_states ["completed", "succeeded"]
+          failed_states ["failed", "error"]
+          status_path "$.status"
+          result_path "$.result"
+        end
+    """,
+    args: [:action]
+  }
+
   @get_endpoint %Spark.Dsl.Entity{
     name: :get_endpoint,
     target: AshJsonApiWrapper.Endpoint,
@@ -90,7 +175,11 @@ defmodule AshJsonApiWrapper.DataLayer do
     ],
     entities: [
       @endpoint,
-      @get_endpoint
+      @get_endpoint,
+      @action_endpoint,
+      @stream_endpoint,
+      @upload_endpoint,
+      @async_endpoint
     ]
   }
 
@@ -118,11 +207,36 @@ defmodule AshJsonApiWrapper.DataLayer do
         A module implementing the `AshJSonApiWrapper.Paginator` behaviour, to allow scanning pages when reading.
         """
       ],
-      tesla: [
-        type: :atom,
-        default: AshJsonApiWrapper.DefaultTesla,
+      req: [
+        type: {:or, [{:mfa_or_fun, 0}, :atom]},
         doc: """
-        The Tesla module to use.
+        A function that returns a configured Req.Request, or a module with a `request/0` function.
+
+        Example:
+
+            req fn ->
+              Req.new()
+              |> AshJsonApiWrapper.Req.attach(
+                base_url: "https://api.example.com",
+                auth: {:bearer, System.get_env("API_TOKEN")}
+              )
+            end
+        """
+      ],
+      base_url: [
+        type: :string,
+        doc: """
+        The base URL for all API requests. Used when `req` is not provided.
+        """
+      ],
+      auth: [
+        type: :any,
+        doc: """
+        Authentication configuration. Supports:
+        - `{:bearer, "token"}` - Bearer token
+        - `{:bearer, {Module, :function, args}}` - Dynamic bearer token via MFA
+        - `{:basic, "user:password"}` - Basic auth
+        - `{:api_key, header: "X-API-Key", value: "key"}` - API key header
         """
       ]
     ]
@@ -159,6 +273,10 @@ defmodule AshJsonApiWrapper.DataLayer do
 
   @impl true
   def can?(_, :create), do: true
+  def can?(_, :update), do: true
+  def can?(_, :destroy), do: true
+  def can?(_, :upsert), do: true
+  def can?(_, :run_action), do: true
   def can?(_, :boolean_filter), do: true
   def can?(_, :filter), do: true
   def can?(_, :limit), do: true
@@ -523,29 +641,573 @@ defmodule AshJsonApiWrapper.DataLayer do
       end
 
     path = endpoint.path || AshJsonApiWrapper.DataLayer.Info.endpoint_base(resource)
-    headers = [{"Content-Type", "application/json"}, {"Accept", "application/json"}]
+
+    # For upserts, use PUT if configured, otherwise default behavior
+    method =
+      cond do
+        endpoint.method ->
+          endpoint.method
+
+        changeset.context[:upsert?] ->
+          :put
+
+        true ->
+          :post
+      end
 
     with {:ok, %{status: status} = response} when status >= 200 and status < 300 <-
-           AshJsonApiWrapper.DataLayer.Info.tesla(resource).get(path,
+           AshJsonApiWrapper.Http.request(resource,
+             method: method,
+             path: path,
              body: body,
-             query: params,
-             headers: headers
+             params: params
            ),
-         {:ok, body} <- Jason.decode(response.body),
-         {:ok, entities} <- get_entities(body, endpoint, resource),
+         {:ok, decoded_body} <- Jason.decode(response.body),
+         {:ok, entities} <- get_entities(decoded_body, endpoint, resource),
          {:ok, processed} <-
            process_entities(entities, resource, endpoint) do
       {:ok, Enum.at(processed, 0)}
     else
-      {:ok, %{status: status} = response} ->
-        # TODO: add method/query params
-        {:error,
-         "Received status code #{status} from GET #{path}. Response: #{inspect(response)}"}
+      {:ok, %{status: _status} = response} ->
+        {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
 
       other ->
         other
     end
   end
+
+  @impl true
+  def update(resource, changeset) do
+    endpoint = AshJsonApiWrapper.DataLayer.Info.endpoint(resource, changeset.action.name)
+
+    base =
+      case endpoint.fields_in || :body do
+        :body ->
+          changeset.context[:data_layer][:body] || %{}
+
+        :params ->
+          changeset.context[:data_layer][:query_params] || %{}
+      end
+
+    # Only include changed attributes in PATCH body
+    {:ok, with_attrs} =
+      changeset.attributes
+      |> Kernel.||(%{})
+      |> Enum.reduce_while({:ok, base}, fn {key, value}, {:ok, acc} ->
+        attribute = Ash.Resource.Info.attribute(resource, key)
+        field = AshJsonApiWrapper.DataLayer.Info.field(resource, attribute.name)
+
+        case Ash.Type.dump_to_embedded(
+               attribute.type,
+               value,
+               attribute.constraints
+             ) do
+          {:ok, dumped} ->
+            path =
+              if field && field.write_path do
+                field.write_path
+              else
+                [to_string(attribute.name)]
+              end
+
+            path =
+              if endpoint.write_entity_path do
+                endpoint.write_entity_path ++ path
+              else
+                path
+              end
+
+            {:cont, {:ok, put_in!(acc, path, dumped)}}
+
+          :error ->
+            {:halt,
+             {:error,
+              Ash.Error.Changes.InvalidAttribute.exception(
+                field: attribute.name,
+                message: "Could not be dumped to embedded"
+              )}}
+        end
+      end)
+
+    {body, params} =
+      case endpoint.fields_in do
+        :params ->
+          {changeset.context[:data_layer][:body] || %{}, with_attrs}
+
+        :body ->
+          {with_attrs, changeset.context[:data_layer][:query_params] || %{}}
+      end
+
+    # Build path with primary key substitution
+    path = endpoint.path || AshJsonApiWrapper.DataLayer.Info.endpoint_base(resource)
+    path = substitute_path_params(path, changeset.data, resource, changeset.context)
+    method = endpoint.method || :patch
+
+    with {:ok, %{status: status} = response} when status >= 200 and status < 300 <-
+           AshJsonApiWrapper.Http.request(resource,
+             method: method,
+             path: path,
+             body: body,
+             params: params
+           ),
+         {:ok, decoded_body} <- Jason.decode(response.body),
+         {:ok, entities} <- get_entities(decoded_body, endpoint, resource),
+         {:ok, processed} <-
+           process_entities(entities, resource, endpoint) do
+      {:ok, Enum.at(processed, 0)}
+    else
+      {:ok, %{status: _status} = response} ->
+        {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+      other ->
+        other
+    end
+  end
+
+  @impl true
+  def destroy(resource, changeset) do
+    endpoint = AshJsonApiWrapper.DataLayer.Info.endpoint(resource, changeset.action.name)
+
+    path = endpoint.path || AshJsonApiWrapper.DataLayer.Info.endpoint_base(resource)
+    path = substitute_path_params(path, changeset.data, resource, changeset.context)
+    method = endpoint.method || :delete
+    params = changeset.context[:data_layer][:query_params] || %{}
+
+    case AshJsonApiWrapper.Http.request(resource,
+           method: method,
+           path: path,
+           params: params
+         ) do
+      {:ok, %{status: status}} when status >= 200 and status < 300 ->
+        :ok
+
+      {:ok, %{status: _status} = response} ->
+        {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  # Note: run_action is not a DataLayer callback. Generic actions should use
+  # Ash.Resource.ManualAction behavior instead. This function is provided as a
+  # helper that can be called from manual action implementations.
+  def run_action(resource, action, input, opts \\ []) do
+    # Check for async endpoint first
+    async_endpoint = AshJsonApiWrapper.DataLayer.Info.async_endpoint(resource, action.name)
+
+    if async_endpoint do
+      run_async_endpoint(resource, action, async_endpoint, input, opts)
+    else
+      # Check for upload endpoint
+      upload_endpoint = AshJsonApiWrapper.DataLayer.Info.upload_endpoint(resource, action.name)
+
+      if upload_endpoint do
+        run_upload_endpoint(resource, action, upload_endpoint, input)
+      else
+        # Check for stream endpoint
+        stream_endpoint = AshJsonApiWrapper.DataLayer.Info.stream_endpoint(resource, action.name)
+
+        if stream_endpoint do
+          run_stream_endpoint(resource, action, stream_endpoint, input, opts)
+        else
+          action_endpoint = AshJsonApiWrapper.DataLayer.Info.action_endpoint(resource, action.name)
+
+          if is_nil(action_endpoint) do
+            {:error, "No action_endpoint, stream_endpoint, upload_endpoint, or async_endpoint configured for action #{action.name}"}
+          else
+            run_action_endpoint(resource, action, action_endpoint, input)
+          end
+        end
+      end
+    end
+  end
+
+  defp run_async_endpoint(resource, action, endpoint, input, opts) do
+    # Build path with argument substitution
+    path = substitute_action_path_params(endpoint.path, input.arguments, action)
+
+    # Build request body from arguments not in path
+    body = build_action_body(action, input.arguments, endpoint)
+
+    params = input.context[:data_layer][:query_params] || %{}
+
+    # Initiate the async operation
+    case AshJsonApiWrapper.Http.request(resource,
+           method: endpoint.method || :post,
+           path: path,
+           body: body,
+           params: params
+         ) do
+      {:ok, %{status: status} = response} when status >= 200 and status < 300 ->
+        # Extract job ID from response
+        with {:ok, decoded_body} <- Jason.decode(response.body),
+             {:ok, job_id} <- extract_job_id(decoded_body, endpoint) do
+          # Check if we should poll or just return the job ID
+          if opts[:no_poll] do
+            {:ok, %{job_id: job_id, status: "pending"}}
+          else
+            # Poll for completion
+            poll_for_completion(resource, endpoint, job_id, opts)
+          end
+        end
+
+      {:ok, %{status: _status} = response} ->
+        {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp extract_job_id(body, endpoint) do
+    case ExJSONPath.eval(body, endpoint.job_id_path) do
+      {:ok, [job_id | _]} when not is_nil(job_id) ->
+        {:ok, to_string(job_id)}
+
+      {:ok, _} ->
+        {:error, "Could not extract job ID from response using path: #{endpoint.job_id_path}"}
+
+      {:error, error} ->
+        {:error, "Invalid job_id_path: #{inspect(error)}"}
+    end
+  end
+
+  defp poll_for_completion(resource, endpoint, job_id, opts) do
+    poll_interval = endpoint.poll_interval || 1000
+    max_attempts = endpoint.max_poll_attempts || 60
+    callback = opts[:poll_callback]
+
+    poll_path = String.replace(endpoint.poll_path, ":job_id", job_id)
+
+    do_poll(resource, endpoint, poll_path, job_id, 0, max_attempts, poll_interval, callback)
+  end
+
+  defp do_poll(resource, endpoint, poll_path, job_id, attempt, max_attempts, interval, callback) do
+    if attempt >= max_attempts do
+      {:error, "Async operation timed out after #{max_attempts} poll attempts"}
+    else
+      case AshJsonApiWrapper.Http.request(resource, method: :get, path: poll_path) do
+        {:ok, %{status: status} = response} when status >= 200 and status < 300 ->
+          with {:ok, decoded_body} <- Jason.decode(response.body) do
+            status_value = extract_status(decoded_body, endpoint)
+
+            # Call callback if provided
+            if is_function(callback, 2) do
+              callback.(status_value, decoded_body)
+            end
+
+            cond do
+              status_value in (endpoint.completed_states || ["completed"]) ->
+                # Extract result
+                extract_async_result(decoded_body, resource, endpoint)
+
+              status_value in (endpoint.failed_states || ["failed", "cancelled"]) ->
+                error_msg = get_error_from_response(decoded_body)
+                {:error, "Async operation failed with status '#{status_value}': #{error_msg}"}
+
+              true ->
+                # Still running, wait and poll again
+                Process.sleep(interval)
+                do_poll(resource, endpoint, poll_path, job_id, attempt + 1, max_attempts, interval, callback)
+            end
+          end
+
+        {:ok, %{status: _status} = response} ->
+          {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+        {:error, error} ->
+          {:error, error}
+      end
+    end
+  end
+
+  defp extract_status(body, endpoint) do
+    status_path = endpoint.status_path || "$.status"
+
+    case ExJSONPath.eval(body, status_path) do
+      {:ok, [status | _]} when is_binary(status) -> status
+      {:ok, [status | _]} when is_atom(status) -> to_string(status)
+      _ -> "unknown"
+    end
+  end
+
+  defp extract_async_result(body, resource, endpoint) do
+    # Extract result if result_path is configured
+    result_body =
+      if endpoint.result_path do
+        case ExJSONPath.eval(body, endpoint.result_path) do
+          {:ok, [result | _]} -> result
+          _ -> body
+        end
+      else
+        body
+      end
+
+    # Process as entities if entity_path is configured
+    if endpoint.entity_path do
+      with {:ok, entities} <- get_action_entities(result_body, endpoint),
+           {:ok, processed} <- process_entities(entities, resource, endpoint) do
+        {:ok, Enum.at(processed, 0) || result_body}
+      end
+    else
+      {:ok, result_body}
+    end
+  end
+
+  defp get_error_from_response(body) when is_map(body) do
+    body["error"] || body["message"] || body["detail"] || inspect(body)
+  end
+
+  defp get_error_from_response(body), do: inspect(body)
+
+  defp run_upload_endpoint(resource, action, endpoint, input) do
+    # Build path with argument substitution
+    path = substitute_action_path_params(endpoint.path, input.arguments, action)
+
+    # Get file from arguments
+    file_field = endpoint.file_field || :file
+    file = Map.get(input.arguments, file_field)
+
+    if is_nil(file) do
+      {:error, "File argument #{file_field} is required for upload"}
+    else
+      # Get additional params from remaining arguments
+      params =
+        action.arguments
+        |> Enum.reject(fn arg -> arg.name == file_field end)
+        |> Enum.reduce(%{}, fn arg, acc ->
+          case Map.get(input.arguments, arg.name) do
+            nil -> acc
+            value -> Map.put(acc, to_string(arg.name), value)
+          end
+        end)
+
+      # Also add any params used in path substitution
+      path_params =
+        Regex.scan(~r/:(\w+)/, endpoint.path)
+        |> Enum.map(fn [_, name] -> String.to_existing_atom(name) end)
+        |> MapSet.new()
+
+      params =
+        params
+        |> Enum.reject(fn {key, _} ->
+          atom_key =
+            if is_atom(key), do: key, else: String.to_existing_atom(key)
+
+          MapSet.member?(path_params, atom_key)
+        end)
+        |> Map.new()
+
+      case AshJsonApiWrapper.Http.upload_request(resource,
+             path: path,
+             file: file,
+             file_field: endpoint.file_field || :file,
+             params: params
+           ) do
+        {:ok, %{status: status} = response} when status >= 200 and status < 300 ->
+          handle_upload_response(response, resource, endpoint)
+
+        {:ok, %{status: _status} = response} ->
+          {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+        {:error, error} ->
+          {:error, error}
+      end
+    end
+  end
+
+  defp handle_upload_response(response, resource, endpoint) do
+    with {:ok, decoded_body} <- Jason.decode(response.body),
+         {:ok, entities} <- get_action_entities(decoded_body, endpoint),
+         {:ok, processed} <- process_entities(entities, resource, endpoint) do
+      {:ok, Enum.at(processed, 0)}
+    end
+  end
+
+  defp run_stream_endpoint(resource, action, endpoint, input, opts) do
+    # Build path with argument substitution
+    path = substitute_action_path_params(endpoint.path, input.arguments, action)
+
+    # Build request body from arguments not in path
+    body = build_action_body(action, input.arguments, endpoint)
+
+    params = input.context[:data_layer][:query_params] || %{}
+    callback = opts[:stream_callback]
+    collect = opts[:collect_events] || callback == nil
+
+    case AshJsonApiWrapper.Http.stream_request(resource,
+           method: endpoint.method || :post,
+           path: path,
+           body: body,
+           params: params,
+           event_type: endpoint.event_type || :sse,
+           callback: callback,
+           collect: collect
+         ) do
+      {:ok, events} when is_list(events) ->
+        {:ok, events}
+
+      {:ok, :done} ->
+        {:ok, nil}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp run_action_endpoint(resource, action, endpoint, input) do
+    # Build path with argument substitution
+    path = substitute_action_path_params(endpoint.path, input.arguments, action)
+
+    # Build request body from remaining arguments (those not used in path)
+    body = build_action_body(action, input.arguments, endpoint)
+
+    params = input.context[:data_layer][:query_params] || %{}
+
+    case AshJsonApiWrapper.Http.request(resource,
+           method: endpoint.method || :post,
+           path: path,
+           body: body,
+           params: params
+         ) do
+      {:ok, %{status: status} = response} when status >= 200 and status < 300 ->
+        handle_action_response(response, resource, endpoint)
+
+      {:ok, %{status: _status} = response} ->
+        {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp substitute_action_path_params(path, arguments, action) do
+    action.arguments
+    |> Enum.reduce(path, fn arg, path ->
+      value = Map.get(arguments, arg.name)
+
+      if value && substitutable_value?(value) do
+        String.replace(path, ":#{arg.name}", to_string(value))
+      else
+        path
+      end
+    end)
+  end
+
+  defp build_action_body(action, arguments, endpoint) do
+    # Get argument names used in path
+    path_params =
+      Regex.scan(~r/:(\w+)/, endpoint.path)
+      |> Enum.map(fn [_, name] -> String.to_existing_atom(name) end)
+      |> MapSet.new()
+
+    # Build body from arguments not used in path
+    body =
+      action.arguments
+      |> Enum.reject(fn arg -> MapSet.member?(path_params, arg.name) end)
+      |> Enum.reduce(%{}, fn arg, acc ->
+        case Map.get(arguments, arg.name) do
+          nil -> acc
+          value -> Map.put(acc, to_string(arg.name), value)
+        end
+      end)
+
+    # Wrap in entity path if configured
+    if endpoint.write_entity_path do
+      put_in!(%{}, endpoint.write_entity_path, body)
+    else
+      body
+    end
+  end
+
+  defp handle_action_response(response, resource, endpoint) do
+    case endpoint.response_type || :entity do
+      :none ->
+        {:ok, nil}
+
+      :map ->
+        case Jason.decode(response.body) do
+          {:ok, body} -> {:ok, body}
+          {:error, _} -> {:ok, %{}}
+        end
+
+      :entity ->
+        with {:ok, decoded_body} <- Jason.decode(response.body),
+             {:ok, entities} <- get_action_entities(decoded_body, endpoint),
+             {:ok, processed} <- process_entities(entities, resource, endpoint) do
+          {:ok, Enum.at(processed, 0)}
+        end
+    end
+  end
+
+  defp get_action_entities(body, endpoint) do
+    case endpoint.entity_path do
+      nil ->
+        {:ok, List.wrap(body)}
+
+      path ->
+        case ExJSONPath.eval(body, path) do
+          {:ok, [entities | _]} ->
+            {:ok, List.wrap(entities)}
+
+          {:ok, _} ->
+            {:ok, []}
+
+          {:error, error} ->
+            {:error, error}
+        end
+    end
+  end
+
+  # Substitute path parameters like :id with actual values from the record or context
+  defp substitute_path_params(path, record, resource, context) do
+    # First, substitute from record attributes
+    path =
+      resource
+      |> Ash.Resource.Info.attributes()
+      |> Enum.reduce(path, fn attr, path ->
+        value = Map.get(record, attr.name)
+
+        if value && substitutable_value?(value) do
+          String.replace(path, ":#{attr.name}", to_string(value))
+        else
+          path
+        end
+      end)
+
+    # Then substitute from context path_params if provided
+    path_params = context[:data_layer][:path_params] || %{}
+
+    Enum.reduce(path_params, path, fn {key, value}, path ->
+      if substitutable_value?(value) do
+        String.replace(path, ":#{key}", to_string(value))
+      else
+        path
+      end
+    end)
+  end
+
+  # Substitute path parameters for query context (read actions)
+  defp substitute_query_path_params(nil, _context), do: nil
+
+  defp substitute_query_path_params(path, context) do
+    path_params = get_in(context, [:data_layer, :path_params]) || %{}
+
+    Enum.reduce(path_params, path, fn {key, value}, path ->
+      if substitutable_value?(value) do
+        String.replace(path, ":#{key}", to_string(value))
+      else
+        path
+      end
+    end)
+  end
+
+  defp substitutable_value?(value) when is_binary(value), do: true
+  defp substitutable_value?(value) when is_atom(value), do: true
+  defp substitutable_value?(value) when is_number(value), do: true
+  defp substitutable_value?(%_{} = struct), do: String.Chars.impl_for(struct) != nil
+  defp substitutable_value?(_), do: false
 
   defp put_in!(body, [key], value) do
     Map.put(body || %{}, key, value)
@@ -586,7 +1248,9 @@ defmodule AshJsonApiWrapper.DataLayer do
       if overridden? do
         query
       else
-        %{query | path: endpoint.path}
+        # Substitute path params from context
+        path = substitute_query_path_params(endpoint.path, query.context)
+        %{query | path: path}
       end
 
     if query.templates do
@@ -654,10 +1318,8 @@ defmodule AshJsonApiWrapper.DataLayer do
         |> limit_offset(query)
         |> process_entities(resource, endpoint)
       else
-        {:ok, %{status: status} = response} ->
-          # TODO: more info here
-          {:error,
-           "Received status code #{status} from #{query.path}. Response: #{inspect(response)}"}
+        {:ok, %{status: _status} = response} ->
+          {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
 
         other ->
           other
@@ -724,15 +1386,15 @@ defmodule AshJsonApiWrapper.DataLayer do
   end
 
   defp make_request(resource, query) do
-    # log_send(path, query)
-    # IO.inspect(query.query_params)
+    method = if query.endpoint, do: query.endpoint.method || :get, else: :get
 
-    AshJsonApiWrapper.DataLayer.Info.tesla(resource).get(query.path,
+    AshJsonApiWrapper.Http.request(resource,
+      method: method,
+      path: query.path,
       body: query.body,
-      query: query.query_params
+      params: query.query_params,
+      headers: query.headers || []
     )
-
-    # |> log_resp(path, query)
   end
 
   # defp log_send(request) do
@@ -871,10 +1533,8 @@ defmodule AshJsonApiWrapper.DataLayer do
               ])
             end
 
-          {:ok, %{status: status} = response} ->
-            # TODO: more info
-            {:error,
-             "Received status code #{status} in #{query.path}. Response: #{inspect(response)}"}
+          {:ok, %{status: _status} = response} ->
+            {:error, AshJsonApiWrapper.ErrorParser.parse(response)}
 
           {:error, error} ->
             {:error, error}

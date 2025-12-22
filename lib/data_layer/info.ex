@@ -12,13 +12,35 @@ defmodule AshJsonApiWrapper.DataLayer.Info do
     Extension.get_opt(resource, [:json_api_wrapper, :endpoints], :base, nil, false)
   end
 
-  @spec tesla(map | Ash.Resource.t()) :: module | nil
-  def tesla(resource) do
+  @spec req(map | Ash.Resource.t()) :: (-> Req.Request.t()) | module | nil
+  def req(resource) do
     Extension.get_opt(
       resource,
       [:json_api_wrapper],
-      :tesla,
-      AshJsonApiWrapper.DefaultTesla,
+      :req,
+      nil,
+      false
+    )
+  end
+
+  @spec base_url(map | Ash.Resource.t()) :: String.t() | nil
+  def base_url(resource) do
+    Extension.get_opt(
+      resource,
+      [:json_api_wrapper],
+      :base_url,
+      nil,
+      false
+    )
+  end
+
+  @spec auth(map | Ash.Resource.t()) :: term | nil
+  def auth(resource) do
+    Extension.get_opt(
+      resource,
+      [:json_api_wrapper],
+      :auth,
+      nil,
       false
     )
   end
@@ -51,6 +73,8 @@ defmodule AshJsonApiWrapper.DataLayer.Info do
 
     resource
     |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    # Only consider standard Endpoint types (not ActionEndpoint, UploadEndpoint, etc.)
+    |> Enum.filter(&match?(%AshJsonApiWrapper.Endpoint{}, &1))
     |> Enum.reject(& &1.get_for)
     |> Enum.find(&Enum.member?(&1.action, action))
     |> case do
@@ -72,6 +96,8 @@ defmodule AshJsonApiWrapper.DataLayer.Info do
 
     resource
     |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    # Only consider standard Endpoint types (not ActionEndpoint, UploadEndpoint, etc.)
+    |> Enum.filter(&match?(%AshJsonApiWrapper.Endpoint{}, &1))
     |> Enum.find(fn endpoint ->
       Enum.member?(endpoint.action, action) && endpoint.get_for == get_for
     end)
@@ -91,5 +117,97 @@ defmodule AshJsonApiWrapper.DataLayer.Info do
   @spec endpoints(map | Ash.Resource.t()) :: list(AshJsonApiWrapper.Endpoint.t())
   def endpoints(resource) do
     Extension.get_entities(resource, [:json_api_wrapper, :endpoints])
+  end
+
+  @spec action_endpoint(map | Ash.Resource.t(), atom) :: AshJsonApiWrapper.ActionEndpoint.t() | nil
+  def action_endpoint(resource, action) do
+    base_path = endpoint_base(resource)
+
+    resource
+    |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    |> Enum.find(fn
+      %AshJsonApiWrapper.ActionEndpoint{action: a} -> a == action
+      _ -> false
+    end)
+    |> case do
+      nil ->
+        nil
+
+      endpoint ->
+        if base_path && endpoint.path do
+          %{endpoint | path: base_path <> endpoint.path}
+        else
+          endpoint
+        end
+    end
+  end
+
+  @spec stream_endpoint(map | Ash.Resource.t(), atom) :: AshJsonApiWrapper.StreamEndpoint.t() | nil
+  def stream_endpoint(resource, action) do
+    base_path = endpoint_base(resource)
+
+    resource
+    |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    |> Enum.find(fn
+      %AshJsonApiWrapper.StreamEndpoint{action: a} -> a == action
+      _ -> false
+    end)
+    |> case do
+      nil ->
+        nil
+
+      endpoint ->
+        if base_path && endpoint.path do
+          %{endpoint | path: base_path <> endpoint.path}
+        else
+          endpoint
+        end
+    end
+  end
+
+  @spec upload_endpoint(map | Ash.Resource.t(), atom) :: AshJsonApiWrapper.UploadEndpoint.t() | nil
+  def upload_endpoint(resource, action) do
+    base_path = endpoint_base(resource)
+
+    resource
+    |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    |> Enum.find(fn
+      %AshJsonApiWrapper.UploadEndpoint{action: a} -> a == action
+      _ -> false
+    end)
+    |> case do
+      nil ->
+        nil
+
+      endpoint ->
+        if base_path && endpoint.path do
+          %{endpoint | path: base_path <> endpoint.path}
+        else
+          endpoint
+        end
+    end
+  end
+
+  @spec async_endpoint(map | Ash.Resource.t(), atom) :: AshJsonApiWrapper.AsyncEndpoint.t() | nil
+  def async_endpoint(resource, action) do
+    base_path = endpoint_base(resource)
+
+    resource
+    |> Extension.get_entities([:json_api_wrapper, :endpoints])
+    |> Enum.find(fn
+      %AshJsonApiWrapper.AsyncEndpoint{action: a} -> a == action
+      _ -> false
+    end)
+    |> case do
+      nil ->
+        nil
+
+      endpoint ->
+        if base_path && endpoint.path do
+          %{endpoint | path: base_path <> endpoint.path}
+        else
+          endpoint
+        end
+    end
   end
 end

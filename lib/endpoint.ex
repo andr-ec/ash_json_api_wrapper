@@ -6,6 +6,7 @@ defmodule AshJsonApiWrapper.Endpoint do
   defstruct [
     :action,
     :path,
+    :method,
     :entity_path,
     :fields,
     :fields_in,
@@ -14,7 +15,8 @@ defmodule AshJsonApiWrapper.Endpoint do
     :runtime_sort?,
     :limit_with,
     :paginator,
-    :__identifier__
+    :__identifier__,
+    __spark_metadata__: nil
   ]
 
   @type t :: %__MODULE__{}
@@ -30,6 +32,11 @@ defmodule AshJsonApiWrapper.Endpoint do
         type: :string,
         default: "/",
         doc: "The path of the endpoint relative to the base, or an absolute path"
+      ],
+      method: [
+        type: {:in, [:get, :post, :patch, :put, :delete]},
+        default: :get,
+        doc: "The HTTP method to use for this endpoint"
       ],
       limit_with: [
         type: :any,
