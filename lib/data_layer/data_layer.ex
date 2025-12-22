@@ -246,7 +246,10 @@ defmodule AshJsonApiWrapper.DataLayer do
 
   use Spark.Dsl.Extension,
     sections: [@json_api_wrapper],
-    transformers: [AshJsonApiWrapper.DataLayer.Transformers.SetEndpointDefaults]
+    transformers: [
+      AshJsonApiWrapper.DataLayer.Transformers.SetEndpointDefaults,
+      AshJsonApiWrapper.DataLayer.Transformers.SetActionRun
+    ]
 
   defmodule Query do
     @moduledoc false
@@ -631,13 +634,33 @@ defmodule AshJsonApiWrapper.DataLayer do
         end
       end)
 
+    # Also include action arguments in the request body
+    {:ok, with_args} =
+      changeset.action.arguments
+      |> Enum.reduce_while({:ok, with_attrs}, fn arg, {:ok, acc} ->
+        case Map.fetch(changeset.arguments, arg.name) do
+          {:ok, value} when not is_nil(value) ->
+            path =
+              if endpoint.write_entity_path do
+                endpoint.write_entity_path ++ [to_string(arg.name)]
+              else
+                [to_string(arg.name)]
+              end
+
+            {:cont, {:ok, put_in!(acc, path, value)}}
+
+          _ ->
+            {:cont, {:ok, acc}}
+        end
+      end)
+
     {body, params} =
       case endpoint.fields_in do
         :params ->
-          {changeset.context[:data_layer][:body] || %{}, with_attrs}
+          {changeset.context[:data_layer][:body] || %{}, with_args}
 
         :body ->
-          {with_attrs, changeset.context[:data_layer][:query_params] || %{}}
+          {with_args, changeset.context[:data_layer][:query_params] || %{}}
       end
 
     path = endpoint.path || AshJsonApiWrapper.DataLayer.Info.endpoint_base(resource)
@@ -1018,10 +1041,22 @@ defmodule AshJsonApiWrapper.DataLayer do
   end
 
   defp handle_upload_response(response, resource, endpoint) do
-    with {:ok, decoded_body} <- Jason.decode(response.body),
-         {:ok, entities} <- get_action_entities(decoded_body, endpoint),
-         {:ok, processed} <- process_entities(entities, resource, endpoint) do
-      {:ok, Enum.at(processed, 0)}
+    case endpoint.response_type || :entity do
+      :none ->
+        {:ok, nil}
+
+      :map ->
+        case Jason.decode(response.body) do
+          {:ok, body} -> {:ok, body}
+          {:error, _} -> {:ok, %{}}
+        end
+
+      :entity ->
+        with {:ok, decoded_body} <- Jason.decode(response.body),
+             {:ok, entities} <- get_action_entities(decoded_body, endpoint),
+             {:ok, processed} <- process_entities(entities, resource, endpoint) do
+          {:ok, Enum.at(processed, 0)}
+        end
     end
   end
 

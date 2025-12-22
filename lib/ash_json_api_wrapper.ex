@@ -44,4 +44,40 @@ defmodule AshJsonApiWrapper do
 
     %{query | context: new_context}
   end
+
+  @doc """
+  Converts a map (typically from an API response) into a resource struct.
+
+  This is useful in custom action implementations where you make direct API calls
+  but want to return a proper Ash resource struct.
+
+  ## Example
+
+      case Req.post(req, url: "/agents", json: params) do
+        {:ok, %{status: 200, body: body}} ->
+          {:ok, AshJsonApiWrapper.to_resource(MyApp.Agent, body)}
+        {:error, error} ->
+          {:error, error}
+      end
+  """
+  @spec to_resource(Ash.Resource.t(), map()) :: struct()
+  def to_resource(resource, entity) when is_map(entity) do
+    resource
+    |> Ash.Resource.Info.attributes()
+    |> Enum.reduce(
+      struct(resource, __meta__: %Ecto.Schema.Metadata{state: :loaded}),
+      fn attr, record ->
+        value = get_field_value(entity, attr)
+        Map.put(record, attr.name, value)
+      end
+    )
+  end
+
+  defp get_field_value(entity, attr) do
+    # Try string key first (typical for JSON responses), then atom key
+    case Map.fetch(entity, to_string(attr.name)) do
+      {:ok, value} -> value
+      :error -> Map.get(entity, attr.name)
+    end
+  end
 end

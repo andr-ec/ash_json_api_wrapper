@@ -17,6 +17,7 @@ defmodule AshJsonApiWrapper.UploadEndpoint do
     :file_field,
     :entity_path,
     :write_entity_path,
+    :response_type,
     fields: nil,
     __spark_metadata__: nil
   ]
@@ -47,6 +48,16 @@ defmodule AshJsonApiWrapper.UploadEndpoint do
     write_entity_path: [
       type: {:list, :string},
       doc: "A path to nest additional fields under in the request"
+    ],
+    response_type: [
+      type: {:in, [:entity, :map, :none]},
+      default: :entity,
+      doc: """
+      How to handle the response:
+      - `:entity` - Parse response as a resource entity
+      - `:map` - Return response body as a map
+      - `:none` - Ignore response body (for void actions)
+      """
     ]
   ]
 
