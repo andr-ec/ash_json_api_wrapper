@@ -154,6 +154,7 @@ defmodule AshJsonApiWrapper.MixProject do
       {:mix_test_watch, "~> 1.0", only: :dev, runtime: false},
       {:parse_trans, "3.4.2", only: [:dev, :test], override: true},
       {:mox, "~> 1.0", only: :test},
+      {:plug, "~> 1.0", only: :test},
       {:mix_audit, ">= 0.0.0", only: [:dev, :test], runtime: false}
     ]
   end

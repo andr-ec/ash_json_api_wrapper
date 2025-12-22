@@ -9,17 +9,8 @@ defmodule AshJsonApiWrapper.OpenApi.PetstoreTest do
 
   @json "test/support/pet_store.json" |> File.read!() |> Jason.decode!()
 
-  defmodule TestingTesla do
-    use Tesla
-
-    # plug(Tesla.Middleware.Headers, [
-    #   {"authorization", "Bearer xxx"}
-    # ])
-  end
-
   @config [
-    tesla: TestingTesla,
-    endpoint: "https://petstore3.swagger.io/api/v3",
+    base_url: "https://petstore3.swagger.io/api/v3",
     resources: [
       Petstore: [
         path: "/store/order/{orderId}",

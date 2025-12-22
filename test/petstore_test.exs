@@ -7,11 +7,6 @@ defmodule AshJsonApiWrapper.Petstore.Test do
   require Ash.Query
   @moduletag :petstore
 
-  defmodule TestingTesla do
-    use Tesla
-    # plug Tesla.Middleware.Logger
-  end
-
   defmodule Petstore do
     use Ash.Resource,
       data_layer: AshJsonApiWrapper.DataLayer,
@@ -19,11 +14,9 @@ defmodule AshJsonApiWrapper.Petstore.Test do
       validate_domain_inclusion?: false
 
     json_api_wrapper do
-      tesla(TestingTesla)
+      base_url("https://petstore3.swagger.io/api/v3")
 
       endpoints do
-        base("https://petstore3.swagger.io/api/v3")
-
         endpoint [:find_pets_by_status, :by_status] do
           path("/pet/findByStatus")
 

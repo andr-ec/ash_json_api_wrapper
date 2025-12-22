@@ -5,29 +5,7 @@
 defmodule AshJsonApiWrapper.CustomPagination.Test do
   use ExUnit.Case
   require Ash.Query
-  import Mox
   @moduletag :custom_pagination
-
-  # Make sure mocks are verified when the test exits
-  setup :verify_on_exit!
-
-  defmodule TestingTesla do
-    use Tesla
-
-    adapter(AshJsonApiWrapper.MockAdapter)
-    # plug(Tesla.Middleware.Logger)
-
-    plug(Tesla.Middleware.Retry,
-      delay: 2000,
-      max_retries: 5,
-      max_delay: 4_000,
-      should_retry: fn
-        {:ok, %{status: status}} when status in [429] -> true
-        {:ok, _} -> false
-        {:error, _} -> true
-      end
-    )
-  end
 
   # ── Custom paginator ──
 
@@ -81,11 +59,15 @@ defmodule AshJsonApiWrapper.CustomPagination.Test do
       validate_domain_inclusion?: false
 
     json_api_wrapper do
-      tesla(TestingTesla)
+      base_url("https://65383945a543859d1bb1528e.mockapi.io/api/v1")
+
+      req(fn ->
+        Req.new()
+        |> Req.Request.register_options([:plug])
+        |> Req.Request.merge_options(plug: {Req.Test, AshJsonApiWrapper.CustomPagination.Test.Users})
+      end)
 
       endpoints do
-        base("https://65383945a543859d1bb1528e.mockapi.io/api/v1")
-
         endpoint :list_users do
           path("/users")
           limit_with {:param, "l"}
@@ -131,40 +113,30 @@ defmodule AshJsonApiWrapper.CustomPagination.Test do
     Application.put_env(:ash, :validate_api_resource_inclusion?, false)
     Application.put_env(:ash, :validate_api_config_inclusion?, false)
 
-    AshJsonApiWrapper.MockAdapter
-    |> expect(:call, 4, fn env, _options ->
-      case env.query do
-        %{"l" => 3, "p" => 2} ->
-          {:ok, %Tesla.Env{env | status: 200, body: "[]"}}
+    Req.Test.stub(AshJsonApiWrapper.CustomPagination.Test.Users, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params
 
-        %{"l" => 3, "p" => 1} ->
-          {:ok,
-           %Tesla.Env{
-             env
-             | status: 200,
-               body: """
-               [
-                {"name": "Kendra Ernser", "id":"1"},
-                {"name": "Max Hartman", "id":"2"},
-                {"name": "John Benton", "id":"3"}
-               ]
-               """
-           }}
+      case query do
+        %{"l" => "3", "p" => "2"} ->
+          Req.Test.json(conn, [])
 
-        query ->
-          {:ok,
-           %Tesla.Env{
-             env
-             | status: 500,
-               body: "Unexpected parameters: #{query |> Kernel.inspect()}"
-           }}
+        %{"l" => "3", "p" => "1"} ->
+          Req.Test.json(conn, [
+            %{"name" => "Kendra Ernser", "id" => "1"},
+            %{"name" => "Max Hartman", "id" => "2"},
+            %{"name" => "John Benton", "id" => "3"}
+          ])
+
+        _ ->
+          conn
+          |> Plug.Conn.put_status(500)
+          |> Plug.Conn.send_resp(500, "Unexpected parameters: #{inspect(query)}")
       end
     end)
 
     users =
       Users
       |> Ash.Query.for_read(:list_users)
-      # |> Ash.Query.limit(2)
       |> Ash.read!(page: [limit: 2, offset: 0])
 
     users2 =
